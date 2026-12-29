@@ -103,6 +103,70 @@ let%expect_test "Emacs objects no longer referenced from OCaml can be gc'ed by E
   return ()
 ;;
 
+let%expect_test "parallel finalizers release every Emacs global reference" =
+  let[@inline never] populate () =
+    (* Write young wrappers into a major-heap array so that the minor GC can
+       distribute their promotion across domains. *)
+    let slots = Array.create ~len:16_384 Value.nil in
+    for i = 0 to Array.length slots - 1 do
+      slots.(i) <- Value.cons Value.nil Value.nil
+    done;
+    Gc.minor ();
+    Gc.keep_alive slots
+  in
+  make_ocaml_garbage_not_keep_emacs_values_alive ();
+  let before = Value.Stat.now () in
+  (* The worker participates in GC but never calls Emacs. *)
+  let stop = Stdlib.Atomic.make false in
+  let worker =
+    Stdlib.Domain.spawn (fun () ->
+      while not (Stdlib.Atomic.get stop) do
+        Stdlib.Domain.cpu_relax ()
+      done)
+  in
+  Exn.protect
+    ~f:(fun () ->
+      populate ();
+      Gc.full_major ())
+    ~finally:(fun () ->
+      Stdlib.Atomic.set stop true;
+      Stdlib.Domain.join worker);
+  make_ocaml_garbage_not_keep_emacs_values_alive ();
+  print_s [%sexp (Value.Stat.diff (Value.Stat.now ()) before : Value.Stat.t)];
+  [%expect
+    {|
+    ((free_performed 16384)
+     (free_scheduled 16384)
+     (root_allocated 16384))
+    |}];
+  return ()
+;;
+
+let%expect_test "a pending Emacs signal defers freeing until the next callback" =
+  let symbol = Value.intern "error" in
+  let f =
+    Function.of_ocaml_func0 [%here] (fun () ->
+      ignore (Value.cons Value.nil Value.nil : Value.t);
+      Gc.full_major ();
+      raise (Value.For_testing.Elisp_signal { symbol; data = Value.nil }))
+    |> Function.to_value
+  in
+  make_ocaml_garbage_not_keep_emacs_values_alive ();
+  let show_pending () =
+    let stat = Value.Stat.now () in
+    print_s [%sexp (stat.free_scheduled - stat.free_performed : int)]
+  in
+  (match Value.funcall0_i f with
+   | () -> assert false
+   | exception Value.For_testing.Elisp_signal _ -> ());
+  show_pending ();
+  [%expect {| 1 |}];
+  free_embedded_ocaml_values ();
+  show_pending ();
+  [%expect {| 0 |}];
+  return ()
+;;
+
 let test_ocaml_gc_handles_references_from_emacs ~make_emacs_reference =
   let force_closure_allocation = Random.int 1232132 in
   let ocaml_value _ =
